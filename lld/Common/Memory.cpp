@@ -23,3 +23,10 @@ lld::SpecificAllocBase::getOrCreate(void *tag, size_t size, size_t align,
   }
   return instance;
 }
+
+SpecificAllocBase *lld::SpecificAllocBase::getOrCreateThreadSafe(
+    void *tag, size_t size, size_t align,
+    SpecificAllocBase *(&creator)(void *)) {
+  std::lock_guard<std::mutex> lock(context().instancesMutex);
+  return getOrCreate(tag, size, align, creator);
+}

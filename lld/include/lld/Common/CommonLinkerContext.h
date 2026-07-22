@@ -23,6 +23,8 @@
 #include "lld/Common/Memory.h"
 #include "llvm/Support/StringSaver.h"
 
+#include <mutex>
+
 namespace llvm {
 class raw_ostream;
 } // namespace llvm
@@ -40,6 +42,8 @@ public:
   llvm::StringSaver saver{bAlloc};
   llvm::UniqueStringSaver uniqueSaver{bAlloc};
   llvm::DenseMap<void *, SpecificAllocBase *> instances;
+  std::mutex instancesMutex;
+  uint64_t generation;
 
   ErrorHandler e;
 };

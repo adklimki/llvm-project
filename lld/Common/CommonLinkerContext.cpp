@@ -21,8 +21,9 @@ using namespace lld;
 // associated with a LLD instance. Only then will LLD be free of global
 // state.
 static CommonLinkerContext *lctx;
+static uint64_t nextGeneration;
 
-CommonLinkerContext::CommonLinkerContext() {
+CommonLinkerContext::CommonLinkerContext() : generation(++nextGeneration) {
   lctx = this;
   // Fire off the static initializations in CGF's constructor.
   codegen::RegisterCodeGenFlags CGF;
@@ -43,6 +44,10 @@ CommonLinkerContext &lld::commonContext() {
 }
 
 bool lld::hasContext() { return lctx != nullptr; }
+
+uint64_t lld::getCommonLinkerContextGeneration() {
+  return commonContext().generation;
+}
 
 void CommonLinkerContext::destroy() {
   if (lctx == nullptr)

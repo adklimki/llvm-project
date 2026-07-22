@@ -23,6 +23,11 @@
 
 #include "llvm/Support/Allocator.h"
 
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <vector>
+
 namespace lld {
 // A base class only used by the CommonLinkerContext to keep track of the
 // SpecificAlloc<> instances.
@@ -30,7 +35,12 @@ struct SpecificAllocBase {
   virtual ~SpecificAllocBase() = default;
   static SpecificAllocBase *getOrCreate(void *tag, size_t size, size_t align,
                                         SpecificAllocBase *(&creator)(void *));
+  static SpecificAllocBase *
+  getOrCreateThreadSafe(void *tag, size_t size, size_t align,
+                        SpecificAllocBase *(&creator)(void *));
 };
+
+uint64_t getCommonLinkerContextGeneration();
 
 // An arena of specific types T, created on-demand.
 template <class T> struct SpecificAlloc : public SpecificAllocBase {
@@ -44,6 +54,26 @@ template <class T> struct SpecificAlloc : public SpecificAllocBase {
 // The address of this static member is only used as a key in
 // CommonLinkerContext::instances. Its value does not matter.
 template <class T> int SpecificAlloc<T>::tag = 0;
+
+// Thread-specific arenas owned by the linker context. Worker threads cache an
+// arena pointer, but do not own its storage.
+template <class T> struct ThreadSpecificAlloc : public SpecificAllocBase {
+  static SpecificAllocBase *create(void *storage) {
+    return new (storage) ThreadSpecificAlloc<T>();
+  }
+
+  llvm::SpecificBumpPtrAllocator<T> &createArena() {
+    std::lock_guard<std::mutex> lock(mutex);
+    arenas.push_back(std::make_unique<llvm::SpecificBumpPtrAllocator<T>>());
+    return *arenas.back();
+  }
+
+  std::mutex mutex;
+  std::vector<std::unique_ptr<llvm::SpecificBumpPtrAllocator<T>>> arenas;
+  static int tag;
+};
+
+template <class T> int ThreadSpecificAlloc<T>::tag = 0;
 
 // Creates the arena on-demand on the first call; or returns it, if it was
 // already created.
@@ -65,20 +95,27 @@ template <typename T, typename... U> T *make(U &&... args) {
 template <typename T>
 inline llvm::SpecificBumpPtrAllocator<T> &
 getSpecificAllocSingletonThreadLocal() {
-  thread_local SpecificAlloc<T> instance;
-  return instance.alloc;
+  struct Cache {
+    uint64_t generation = 0;
+    llvm::SpecificBumpPtrAllocator<T> *arena = nullptr;
+  };
+  thread_local Cache cache;
+
+  uint64_t generation = getCommonLinkerContextGeneration();
+  if (cache.generation != generation) {
+    SpecificAllocBase *instance = SpecificAllocBase::getOrCreateThreadSafe(
+        &ThreadSpecificAlloc<T>::tag, sizeof(ThreadSpecificAlloc<T>),
+        alignof(ThreadSpecificAlloc<T>), ThreadSpecificAlloc<T>::create);
+    cache.arena =
+        &static_cast<ThreadSpecificAlloc<T> *>(instance)->createArena();
+    cache.generation = generation;
+  }
+  return *cache.arena;
 }
 
-// Create a new instance of T off a thread-local SpecificAlloc, used by code
-// like parallel input section initialization. The use cases assume that the
-// return value outlives the containing parallelForEach (if exists), which is
-// currently guaranteed: when parallelForEach returns, the threads allocating
-// the TLS are not destroyed.
-//
-// Note: Some ports (e.g. ELF) have lots of global states which are currently
-// infeasible to remove, and context() just adds overhead with no benefit. The
-// allocation performance is of higher importance, so we simply use thread_local
-// allocators instead of doing context indirection and pthread_getspecific.
+// Create a new instance of T off an arena dedicated to the calling thread.
+// The linker context owns each arena so allocations remain valid if a worker
+// exits before the link completes.
 template <typename T, typename... U> T *makeThreadLocal(U &&...args) {
   return new (getSpecificAllocSingletonThreadLocal<T>().Allocate())
       T(std::forward<U>(args)...);
